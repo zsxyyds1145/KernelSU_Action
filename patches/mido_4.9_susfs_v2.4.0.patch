@@ -297,6 +297,18 @@ diff -ruN a/fs/exec.c b/fs/exec.c
  out_free:
  	free_bprm(bprm);
  	kfree(pathbuf);
+diff -ruN a/fs/ext4/page-io.c b/fs/ext4/page-io.c
+--- a/fs/ext4/page-io.c	2021-12-29 23:29:09.000000000 +0800
++++ b/fs/ext4/page-io.c	2026-12-20 22:32:09.062517900 +0800
+@@ -255,6 +255,8 @@
+ {
+ 	if (atomic_dec_and_test(&io_end->count)) {
+ 		if (!(io_end->flag & EXT4_IO_END_UNWRITTEN) || !io_end->size) {
++			if (io_end->flag & EXT4_IO_END_UNWRITTEN)
++				ext4_clear_io_unwritten_flag(io_end);
+ 			ext4_release_io_end(io_end);
+ 			return;
+ 		}
 diff -ruN a/fs/Makefile b/fs/Makefile
 --- a/fs/Makefile	2021-12-29 23:29:09.000000000 +0800
 +++ b/fs/Makefile	2026-12-20 20:44:32.738940100 +0800
