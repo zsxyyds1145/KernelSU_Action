@@ -15,6 +15,21 @@ WORKSPACE=${WORKSPACE:-$(cd "${KERNEL_DIR}/.." && pwd)}
 # with the working directory changed into the kernel tree.
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
+# mido 4.9 SUSFS v2.4.0 bundle (path_umount + SukiSU/SUSFS inline hooks + SUSFS).
+MIDO_SUSFS_PATCH="${REPO_ROOT}/patches/mido_4.9_susfs_v2.4.0.patch"
+
+mido_susfs_patch_apply() {
+	group "Applying mido 4.9 SUSFS v2.4.0 patch"
+	[ -f "$MIDO_SUSFS_PATCH" ] || die "missing ${MIDO_SUSFS_PATCH}"
+	( cd "$KERNEL_DIR" && apply_patch "$MIDO_SUSFS_PATCH" 1 ) \
+		|| die "mido SUSFS v2.4.0 patch failed; the kernel tree may have changed"
+	export_env SUSFS_VERSION "v2.4.0"
+	export_env SUSFS_BRANCH_RESOLVED "mido-4.9-v2.4.0"
+	ok "mido SUSFS v2.4.0 patch applied (includes path_umount + SUSFS inline hooks)"
+	summary "| SUSFS | \`v2.4.0\` (mido 4.9 custom patch) |"
+	endgroup
+}
+
 # ====================================================================== SUSFS
 
 # susfs_branch_for KVER -- map a kernel version onto a susfs4ksu branch.
@@ -371,22 +386,33 @@ if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
 		hooks)        hooks_patch_apply ;;
 		kpm)          kpm_patch_image "$2" ;;
 		all)
-			# Order matters and this is the tested one (4.19 + SukiSU builtin
-			# + SUSFS 1.5.5, no rejects):
-			#   path_umount and the hook patches both key off textual anchors
-			#   in files that SUSFS later rewrites, so they go first.
-			if is_true "${ENABLE_PATH_UMOUNT:-false}"; then path_umount_apply; fi
+			# mido + SukiSU-Nova builtin uses a single, tree-specific patch:
+			# path_umount + SUSFS v2.4.0 + the inline hooks that go with it.
+			# The generic flow below would otherwise apply stale SUSFS 1.5.5
+			# and the old KernelSU hook script, so skip it for this profile.
+			if [ -f "$MIDO_SUSFS_PATCH" ] && \
+			   [ "${KERNEL_CONFIG:-}" = "mido_defconfig" ] && \
+			   [ "${KSU_VARIANT:-none}" = "sukisu-ultra" ] && \
+			   is_true "${ENABLE_SUSFS:-false}"; then
+				mido_susfs_patch_apply
+			else
+				# Order matters and this is the tested one (4.19 + SukiSU builtin
+				# + SUSFS 1.5.5, no rejects):
+				#   path_umount and the hook patches both key off textual anchors
+				#   in files that SUSFS later rewrites, so they go first.
+				if is_true "${ENABLE_PATH_UMOUNT:-false}"; then path_umount_apply; fi
 
-			# Driven by the *resolved* hook mode, not the raw setting, so that
-			# KSU_HOOK_MODE=auto on a pre-GKI kernel still gets its hooks
-			# patched in rather than only getting the Kconfig symbol set.
-			if [ "${KSU_VARIANT:-none}" != "none" ] &&
-			   [ "${KSU_HOOK_MODE_RESOLVED:-}" = "manual" ]; then
-				hooks_patch_apply
+				# Driven by the *resolved* hook mode, not the raw setting, so that
+				# KSU_HOOK_MODE=auto on a pre-GKI kernel still gets its hooks
+				# patched in rather than only getting the Kconfig symbol set.
+				if [ "${KSU_VARIANT:-none}" != "none" ] &&
+				   [ "${KSU_HOOK_MODE_RESOLVED:-}" = "manual" ]; then
+					hooks_patch_apply
+				fi
+
+				if is_true "${ENABLE_SUSFS:-false}";      then susfs_apply;      fi
+				if is_true "${ENABLE_HIDE_STUFF:-false}"; then hide_stuff_apply; fi
 			fi
-
-			if is_true "${ENABLE_SUSFS:-false}";      then susfs_apply;      fi
-			if is_true "${ENABLE_HIDE_STUFF:-false}"; then hide_stuff_apply; fi
 			;;
 		*) die "unknown patch step '$1'" ;;
 	esac
