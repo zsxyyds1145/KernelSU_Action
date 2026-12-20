@@ -1,3 +1,78 @@
+diff -ruN a/arch/arm64/boot/dts/qcom/mido/msm8953-general-mido.dtsi b/arch/arm64/boot/dts/qcom/mido/msm8953-general-mido.dtsi
+--- a/arch/arm64/boot/dts/qcom/mido/msm8953-general-mido.dtsi	2021-12-29 23:29:09.000000000 +0800
++++ b/arch/arm64/boot/dts/qcom/mido/msm8953-general-mido.dtsi	2026-12-20 23:02:31.421398000 +0800
+@@ -169,39 +169,25 @@
+ };
+ 
+ &pmi_haptic {
++	compatible = "qcom,qpnp-haptics";
+ 	status = "okay";
+-	qcom,vmax-mv = <2700>;
+-	qcom,play-rate-us = <6667>;
+-	wf_0 {
+-		qcom,wf-vmax-mv = <2900>;
+-		qcom,wf-pattern = [7e 3e 3e 3e];
+-		qcom,wf-play-rate-us = <6667>;
+-	};
+-	wf_1 {
+-		qcom,wf-vmax-mv = <2900>;
+-		qcom,wf-pattern = [7e 7e 7e 02 02 02 02 02 02];
+-		qcom,wf-play-rate-us = <7143>;
+-	};
+-	wf_2 {
+-		qcom,wf-vmax-mv = <2900>;
+-		qcom,wf-pattern = [7e 7e 7e];
+-		qcom,wf-play-rate-us = <4000>;
+-	};
+-	wf_3 {
+-		qcom,wf-vmax-mv = <2900>;
+-		qcom,wf-pattern = [7e 7e 7e 7e];
+-		qcom,wf-play-rate-us = <6667>;
+-	};
+-	wf_4 {
+-		qcom,wf-vmax-mv = <2900>;
+-		qcom,wf-pattern = [7e 7e 7e];
+-		qcom,wf-play-rate-us = <5000>;
+-	};
+-	wf_5 {
+-		qcom,wf-vmax-mv = <2900>;
+-		qcom,wf-pattern = [7e 7e 7e 7e];
+-		qcom,wf-play-rate-us = <6667>;
+-	};
++	qcom,pmic-revid = <&pmi8950_revid>;
++	vcc_pon-supply = <&pon_perph_reg>;
++	qcom,int-pwm-freq-khz = <505>;
++	qcom,play-mode = "direct";
++	qcom,wave-play-rate-us = <5263>;
++	qcom,actuator-type = <1>;
++	qcom,wave-shape = "square";
++	qcom,vmax-mv = <3000>;
++	qcom,ilim-ma = <800>;
++	qcom,sc-deb-cycles = <8>;
++	qcom,en-brake;
++	qcom,brake-pattern = <3 3 0 0>;
++	qcom,wave-samples = <0x3e 0x3e 0x3e 0x3e 0x3e 0x3e 0x3e 0x3e>;
++	qcom,wave-rep-cnt = <1>;
++	qcom,wave-samp-rep-cnt = <1>;
++	qcom,use-play-irq;
++	qcom,use-sc-irq;
+ };
+ 
+ &soc {
+diff -ruN a/arch/arm64/configs/mido_defconfig b/arch/arm64/configs/mido_defconfig
+--- a/arch/arm64/configs/mido_defconfig	2021-12-29 23:29:09.000000000 +0800
++++ b/arch/arm64/configs/mido_defconfig	2026-12-20 23:02:31.449077800 +0800
+@@ -557,8 +557,8 @@
+ CONFIG_LEDS_QPNP=y
+ CONFIG_LEDS_QPNP_FLASH=y
+ CONFIG_LEDS_QPNP_WLED=y
+-# CONFIG_LEDS_QPNP_HAPTICS is not set
+-CONFIG_INPUT_QTI_HAPTICS=y
++CONFIG_LEDS_QPNP_HAPTICS=y
++# CONFIG_INPUT_QTI_HAPTICS is not set
+ CONFIG_LEDS_AW2013=y
+ CONFIG_LEDS_TRIGGERS=y
+ CONFIG_LEDS_TRIGGER_TIMER=y
 diff -ruN a/block/ioprio.c b/block/ioprio.c
 --- a/block/ioprio.c	2021-12-29 23:29:09.000000000 +0800
 +++ b/block/ioprio.c	2026-12-20 20:44:32.736757700 +0800
