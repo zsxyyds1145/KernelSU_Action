@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env bash
+#!/usr/bin/env bash
 # Kernel source patching: SUSFS, path_umount backport, hide_stuff, manual hooks.
 #
 # Everything here is idempotent and version-aware. Each step is skipped with a
