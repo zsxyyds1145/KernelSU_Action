@@ -31,32 +31,21 @@ mido_susfs_patch_apply() {
 }
 
 # akershus 4.9 SUSFS (susfs4ksu kernel-4.9 patch adapted to LineageOS 22.2 4.9.337).
-AKERSHUS_SUSFS_PATCH="${REPO_ROOT}/patches/akershus_4.9_susfs_v2.4.0.patch"
+AKERSHUS_SUSFS_PATCH="${REPO_ROOT}/patches/akershus_4.9_susfs_v2.4.0_full.patch"
 
 akershus_susfs_patch_apply() {
-	group "Applying akershus 4.9 SUSFS patch"
-	local branch="kernel-4.9"
-	local repo=${SUSFS_REPO:-https://gitlab.com/simonpunk/susfs4ksu.git}
-	local susfs_dir="${WORKSPACE}/susfs4ksu-akershus"
-	local kp
-	rm -rf "$susfs_dir"
-	retry 3 git clone -q --depth=1 -b "$branch" "$repo" "$susfs_dir" \
-		|| die "failed to clone ${repo} @ ${branch}"
-	kp="${susfs_dir}/kernel_patches"
-	[ -d "$kp" ] || die "unexpected susfs4ksu layout: ${kp} missing"
-	# Our adapted patch only touches existing files; the SUSFS core sources and
-	# headers still have to be dropped into the tree first, exactly like the
-	# generic susfs_apply() flow does.
-	info "copying SUSFS sources into the kernel tree"
-	cp -v "${kp}/fs/"*.c            "${KERNEL_DIR}/fs/"            2>/dev/null || true
-	cp -v "${kp}/include/linux/"*.h "${KERNEL_DIR}/include/linux/" 2>/dev/null || true
+	group "Applying akershus 4.9 SUSFS v2.4.0 patch"
 	[ -f "$AKERSHUS_SUSFS_PATCH" ] || die "missing ${AKERSHUS_SUSFS_PATCH}"
+	# Self-contained SUSFS v2.4.0 port for the LineageOS 22.2 4.9.337 tree:
+	# the GKI-era SUSFS API backported to 4.9, plus the SukiSU-Ultra inline-hook
+	# call sites (ksu_handle_*) that CONFIG_KSU_SUSFS relies on. It also carries
+	# the susfs core sources (fs/susfs.c, include/linux/susfs*.h) itself.
 	( cd "$KERNEL_DIR" && apply_patch "$AKERSHUS_SUSFS_PATCH" 1 ) \
 		|| die "akershus SUSFS patch failed; the kernel tree may have changed"
 	export_env SUSFS_VERSION "v2.4.0"
-	export_env SUSFS_BRANCH_RESOLVED "akershus-4.9-v2.4.0"
+	export_env SUSFS_BRANCH_RESOLVED "akershus-4.9-v2.4.0-full"
 	ok "akershus SUSFS v2.4.0 patch applied"
-	summary "| SUSFS | \`v2.4.0\` (akershus 4.9 adapted patch) |"
+	summary "| SUSFS | \`v2.4.0\` (akershus 4.9 adapted patch, inline hooks) |"
 	endgroup
 }
 
