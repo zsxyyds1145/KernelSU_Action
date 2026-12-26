@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+﻿#!/usr/bin/env bash
 # Kernel source patching: SUSFS, path_umount backport, hide_stuff, manual hooks.
 #
 # Everything here is idempotent and version-aware. Each step is skipped with a
@@ -27,6 +27,21 @@ mido_susfs_patch_apply() {
 	export_env SUSFS_BRANCH_RESOLVED "mido-4.9-v2.4.0"
 	ok "mido SUSFS v2.4.0 patch applied (includes path_umount + SUSFS inline hooks)"
 	summary "| SUSFS | \`v2.4.0\` (mido 4.9 custom patch) |"
+	endgroup
+}
+
+# akershus 4.9 SUSFS (susfs4ksu kernel-4.9 patch adapted to LineageOS 22.2 4.9.337).
+AKERSHUS_SUSFS_PATCH="${REPO_ROOT}/patches/akershus_4.9_susfs_v2.4.0.patch"
+
+akershus_susfs_patch_apply() {
+	group "Applying akershus 4.9 SUSFS patch"
+	[ -f "$AKERSHUS_SUSFS_PATCH" ] || die "missing ${AKERSHUS_SUSFS_PATCH}"
+	( cd "$KERNEL_DIR" && apply_patch "$AKERSHUS_SUSFS_PATCH" 1 ) \
+		|| die "akershus SUSFS patch failed; the kernel tree may have changed"
+	export_env SUSFS_VERSION "v2.4.0"
+	export_env SUSFS_BRANCH_RESOLVED "akershus-4.9-v2.4.0"
+	ok "akershus SUSFS v2.4.0 patch applied"
+	summary "| SUSFS | \`v2.4.0\` (akershus 4.9 adapted patch) |"
 	endgroup
 }
 
@@ -390,7 +405,12 @@ if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
 			# path_umount + SUSFS v2.4.0 + the inline hooks that go with it.
 			# The generic flow below would otherwise apply stale SUSFS 1.5.5
 			# and the old KernelSU hook script, so skip it for this profile.
-			if [ -f "$MIDO_SUSFS_PATCH" ] && \
+			if [ -f "$AKERSHUS_SUSFS_PATCH" ] && \
+			   [ "${KERNEL_CONFIG:-}" = "vendor/zte/akershus_defconfig" ] && \
+			   [ "${KSU_VARIANT:-none}" = "sukisu-ultra" ] && \
+			   is_true "${ENABLE_SUSFS:-false}"; then
+				akershus_susfs_patch_apply
+			elif [ -f "$MIDO_SUSFS_PATCH" ] && \
 			   [ "${KERNEL_CONFIG:-}" = "mido_defconfig" ] && \
 			   [ "${KSU_VARIANT:-none}" = "sukisu-ultra" ] && \
 			   is_true "${ENABLE_SUSFS:-false}"; then
@@ -417,3 +437,4 @@ if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
 		*) die "unknown patch step '$1'" ;;
 	esac
 fi
+
