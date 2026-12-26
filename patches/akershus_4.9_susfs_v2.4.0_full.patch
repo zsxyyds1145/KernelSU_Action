@@ -1192,7 +1192,17 @@ diff --git a/fs/open.c b/fs/open.c
  SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
  {
  	const struct cred *old_cred;
-@@ -411,7 +424,23 @@
+@@ -369,6 +382,9 @@
+ 	struct vfsmount *mnt;
+ 	int res;
+ 	unsigned int lookup_flags = LOOKUP_FOLLOW;
++#ifdef CONFIG_KSU_SUSFS
++	struct filename *fname = NULL;
++#endif
+ 
+ 	if (mode & ~S_IRWXO)	/* where's F_OK, X_OK, W_OK, R_OK? */
+ 		return -EINVAL;
+@@ -411,7 +427,23 @@
  
  	old_cred = override_creds(override_cred);
  retry:
