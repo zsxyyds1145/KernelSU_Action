@@ -35,6 +35,21 @@ AKERSHUS_SUSFS_PATCH="${REPO_ROOT}/patches/akershus_4.9_susfs_v2.4.0.patch"
 
 akershus_susfs_patch_apply() {
 	group "Applying akershus 4.9 SUSFS patch"
+	local branch="kernel-4.9"
+	local repo=${SUSFS_REPO:-https://gitlab.com/simonpunk/susfs4ksu.git}
+	local susfs_dir="${WORKSPACE}/susfs4ksu-akershus"
+	local kp
+	rm -rf "$susfs_dir"
+	retry 3 git clone -q --depth=1 -b "$branch" "$repo" "$susfs_dir" \
+		|| die "failed to clone ${repo} @ ${branch}"
+	kp="${susfs_dir}/kernel_patches"
+	[ -d "$kp" ] || die "unexpected susfs4ksu layout: ${kp} missing"
+	# Our adapted patch only touches existing files; the SUSFS core sources and
+	# headers still have to be dropped into the tree first, exactly like the
+	# generic susfs_apply() flow does.
+	info "copying SUSFS sources into the kernel tree"
+	cp -v "${kp}/fs/"*.c            "${KERNEL_DIR}/fs/"            2>/dev/null || true
+	cp -v "${kp}/include/linux/"*.h "${KERNEL_DIR}/include/linux/" 2>/dev/null || true
 	[ -f "$AKERSHUS_SUSFS_PATCH" ] || die "missing ${AKERSHUS_SUSFS_PATCH}"
 	( cd "$KERNEL_DIR" && apply_patch "$AKERSHUS_SUSFS_PATCH" 1 ) \
 		|| die "akershus SUSFS patch failed; the kernel tree may have changed"
