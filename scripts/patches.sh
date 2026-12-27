@@ -1170,3 +1170,160 @@ if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == all && "${KERNEL_CONFIG:-}" == 
         grep -n 'CONFIG_MILLET_NETLINK_PROTO' drivers/millet/millet.h
     )
 fi
+
+# Akershus OS3: AOD-phase double-tap support in synaptics_zte_2.7 touch driver.
+# During DOZE_AOD the display stays ON so the driver is not suspended and the
+# suspend-path wake gesture is inactive.  A userspace helper (97-aod-gesture.sh)
+# toggles /proc/touchscreen/aod_active from DozeMachine logs; when active the
+# driver detects a double tap from normal touch events and emits KEY_WAKEUP.
+if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == all && "${KERNEL_CONFIG:-}" == vendor/zte/akershus_defconfig ]]; then
+    (
+        cd "$KERNEL_DIR"
+        python3 - <<'PY'
+from pathlib import Path
+p = Path('drivers/input/touchscreen/synaptics_zte_2.7/synaptics_dsx_core.c')
+s = p.read_text()
+
+if 'syna_aod_active' not in s:
+    inc = '#include <linux/kernel.h>\n'
+    assert inc in s
+    if '#include <linux/jiffies.h>' not in s:
+        s = s.replace(inc, inc + '#include <linux/jiffies.h>\n', 1)
+
+    anchor = 'static bool syna_wake_gesture_flag = false;\n'
+    assert anchor in s
+    s = s.replace(anchor, anchor +
+        'static bool syna_aod_active;\n'
+        'static unsigned long syna_aod_down_jiffies;\n'
+        'static unsigned long syna_aod_up_jiffies;\n', 1)
+
+    ife = 'static int synaptics_rmi4_f12_abs_report(struct synaptics_rmi4_data *rmi4_data,'
+    helper = '''static void syna_aod_tap_report(struct synaptics_rmi4_data *rmi4_data, int fingers)
+{
+	unsigned long now = jiffies;
+
+	if (!syna_aod_active) {
+		syna_aod_up_jiffies = 0;
+		return;
+	}
+	/* same finger-up may be reported through two paths: debounce */
+	if (syna_aod_up_jiffies &&
+	    time_before(now, syna_aod_up_jiffies + msecs_to_jiffies(60)))
+		return;
+
+	if (syna_aod_down_jiffies &&
+	    time_before(now, syna_aod_down_jiffies + msecs_to_jiffies(400)) &&
+	    fingers <= 1) {
+		if (syna_aod_up_jiffies &&
+		    time_before(now, syna_aod_up_jiffies + msecs_to_jiffies(450))) {
+			syna_aod_up_jiffies = 0;
+			syna_aod_down_jiffies = 0;
+			pr_notice("%s: AOD double tap detected -> KEY_WAKEUP\\n", __func__);
+			input_report_key(rmi4_data->input_dev, KEY_WAKEUP, 1);
+			input_sync(rmi4_data->input_dev);
+			input_report_key(rmi4_data->input_dev, KEY_WAKEUP, 0);
+			input_sync(rmi4_data->input_dev);
+			return;
+		}
+		syna_aod_up_jiffies = now;
+		return;
+	}
+	syna_aod_up_jiffies = 0;
+}
+
+'''
+    assert ife in s
+    s = s.replace(ife, helper + ife, 1)
+
+    td_old = '\t\tif ((!finger_presence) && (finger == 0))\n\t\t\tpr_notice("%s : touch down[%u,%u]\\n", __func__, x, y);\n'
+    td_new = ('\t\tif ((!finger_presence) && (finger == 0)) {\n'
+              '\t\t\tpr_notice("%s : touch down[%u,%u]\\n", __func__, x, y);\n'
+              '\t\t\tif (syna_aod_active)\n'
+              '\t\t\t\tsyna_aod_down_jiffies = jiffies;\n'
+              '\t\t}\n')
+    assert td_old in s
+    s = s.replace(td_old, td_new, 1)
+
+    tu_old = '\tif (touch_count == 0) {\n\t\tfinger_presence = 0;\n\t\tpr_notice("%s : touch up: max_num: %d\\n", __func__, max_touch_num);\n\t\tmax_touch_num = 0;\n'
+    tu_new = ('\tif (touch_count == 0) {\n\t\tfinger_presence = 0;\n'
+              '\t\tpr_notice("%s : touch up: max_num: %d\\n", __func__, max_touch_num);\n'
+              '\t\tsyna_aod_tap_report(rmi4_data, max_touch_num);\n'
+              '\t\tmax_touch_num = 0;\n')
+    assert tu_old in s
+    s = s.replace(tu_old, tu_new, 1)
+
+    ep_old = '\tif (!fingers_to_process) {\n\t\tsynaptics_rmi4_free_fingers(rmi4_data);\n\t\tfinger_presence = 0;\n\t\tstylus_presence = 0;\n\t\treturn 0;\n\t}\n'
+    ep_new = ('\tif (!fingers_to_process) {\n\t\tsynaptics_rmi4_free_fingers(rmi4_data);\n'
+              '\t\tfinger_presence = 0;\n\t\tstylus_presence = 0;\n'
+              '\t\tsyna_aod_tap_report(rmi4_data, 1);\n\t\treturn 0;\n\t}\n')
+    assert ep_old in s
+    s = s.replace(ep_old, ep_new, 1)
+
+    wg_end = '\tpr_notice("%s: rmi4_data->enable_wakeup_gesture=%d\\n",\n\t\t__func__, rmi4_data->enable_wakeup_gesture);\n\n\treturn count;\n}\n'
+    aodfns = wg_end + '''
+static ssize_t synaptics_rmi4_aod_active_read(struct file *file,
+					 char __user *buffer, size_t size, loff_t *ppos)
+{
+	char data_buf[16];
+	int count;
+
+	if (*ppos)
+		return 0;
+	count = snprintf(data_buf, sizeof(data_buf), "%d\\n", syna_aod_active ? 1 : 0);
+	if (copy_to_user(buffer, data_buf, count))
+		return -EINVAL;
+	*ppos += count;
+	return count;
+}
+
+static ssize_t synaptics_rmi4_aod_active_write(struct file *file,
+				const char __user *buffer, size_t count, loff_t *pos)
+{
+	char data_buf[16] = {0};
+	unsigned int input;
+
+	if (count >= sizeof(data_buf))
+		count = sizeof(data_buf) - 1;
+	if (copy_from_user(data_buf, buffer, count))
+		return -EFAULT;
+	if (kstrtouint(data_buf, 0, &input))
+		return -EINVAL;
+	syna_aod_active = (input > 0);
+	if (!syna_aod_active) {
+		syna_aod_down_jiffies = 0;
+		syna_aod_up_jiffies = 0;
+	}
+	pr_notice("%s: aod_active=%d\\n", __func__, syna_aod_active);
+	return count;
+}
+'''
+    assert s.count(wg_end) == 1
+    s = s.replace(wg_end, aodfns, 1)
+
+    fops_old = 'static const struct file_operations  proc_ops_wake_gesture = {\n\t   .owner = THIS_MODULE,\n\t.read = synaptics_rmi4_wake_gesture_read,\n\t.write = synaptics_rmi4_wake_gesture_write,\n};\n'
+    fops_new = fops_old + '''
+static const struct file_operations proc_ops_aod_active = {
+	.owner = THIS_MODULE,
+	.read = synaptics_rmi4_aod_active_read,
+	.write = synaptics_rmi4_aod_active_write,
+};
+'''
+    assert fops_old in s
+    s = s.replace(fops_old, fops_new, 1)
+
+    pc_old = '\trefresh = proc_create("wake_gesture", 0664, dir, &proc_ops_wake_gesture);\n\tif (refresh == NULL)\n\t\tpr_notice("proc_create wake_gesture failed!\\n");\n'
+    pc_new = pc_old + '''
+	refresh = proc_create("aod_active", 0664, dir, &proc_ops_aod_active);
+	if (refresh == NULL)
+		pr_notice("proc_create aod_active failed!\\n");
+'''
+    assert pc_old in s
+    s = s.replace(pc_old, pc_new, 1)
+
+    p.write_text(s)
+    print('patched synaptics_zte_2.7: aod-phase double tap support')
+else:
+    print('synaptics aod_active patch already applied')
+PY
+    )
+fi
