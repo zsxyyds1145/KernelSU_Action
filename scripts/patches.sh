@@ -1504,3 +1504,22 @@ print('millet thaw hooks (binder/signal) installed')
 PY
     )
 fi
+
+# Akershus OS3: fix implicit declaration of millet_binder_hook in binder.c (millet.h is not included there)
+if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == all && "${KERNEL_CONFIG:-}" == vendor/zte/akershus_defconfig ]]; then
+    (
+        cd "$KERNEL_DIR"
+        python3 - <<'PY'
+from pathlib import Path
+p = Path('drivers/android/binder.c')
+s = p.read_text()
+decl = '\textern void millet_binder_hook(u32 dst_uid, s32 dst_pid, u32 caller_uid, s32 caller_pid,\n\t\t\t\ts32 caller_tid, u8 is_oneway, u32 code, u8 buf_warn);\n'
+if decl not in s:
+    anchor = '\t{\n\t\tu32 __millet_duid = from_kuid_munged(&init_user_ns,'
+    assert anchor in s
+    s = s.replace(anchor, decl + anchor, 1)
+    p.write_text(s)
+print('binder.c: added millet_binder_hook prototype')
+PY
+    )
+fi
