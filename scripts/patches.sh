@@ -1327,3 +1327,180 @@ else:
 PY
     )
 fi
+
+# Akershus OS3: millet thaw hooks (binder transaction + wakeup signal events) - stage 3
+# The millet userspace monitor needs these events so Greeze can thaw (wake) a frozen app.
+if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == all && "${KERNEL_CONFIG:-}" == vendor/zte/akershus_defconfig ]]; then
+    (
+        cd "$KERNEL_DIR"
+        cat > drivers/millet/millet_ev.c <<'MILLET_EOF'
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * millet event hooks for the 4.9 port: notify the Xiaomi millet monitor when
+ * a binder transaction or a wakeup signal targets an app.
+ */
+#include <linux/kernel.h>
+#include <linux/sched.h>
+#include <linux/sched/signal.h>
+#include <linux/signal.h>
+#include <linux/cred.h>
+#include <linux/uidgid.h>
+#include <linux/user_namespace.h>
+#include <linux/jiffies.h>
+#include <linux/spinlock.h>
+
+#include "millet.h"
+
+static bool millet_is_wakeup_signal(int sig)
+{
+	switch (sig) {
+	case SIGKILL:
+	case SIGTERM:
+	case SIGABRT:
+	case SIGQUIT:
+	case SIGSEGV:
+	case SIGBUS:
+	case SIGFPE:
+	case SIGILL:
+	case SIGSYS:
+	case SIGCONT:
+		return true;
+	default:
+		return false;
+	}
+}
+
+void millet_sig_hook(int sig, struct task_struct *dst)
+{
+	struct millet_msg msg;
+	u32 uid;
+
+	if (!dst || !millet_is_wakeup_signal(sig))
+		return;
+
+	rcu_read_lock();
+	uid = from_kuid_munged(&init_user_ns, __task_cred(dst)->uid);
+	rcu_read_unlock();
+	if (uid < 10000)
+		return;
+
+	millet_fill_common(&msg, SIG_TYPE, SIG_TYPE, MSG_TO_USER, uid);
+	msg.pri[0] = (u64)sig;
+	msg.mod.k_sig.killed_pid = task_tgid_nr(dst);
+	millet_sendmsg(&msg);
+}
+
+static DEFINE_SPINLOCK(millet_bh_lock);
+static unsigned long millet_bh_last_any;
+static unsigned long millet_bh_last_uid_jiffies;
+static int millet_bh_last_uid = -1;
+
+void millet_binder_hook(u32 dst_uid, s32 dst_pid, u32 caller_uid, s32 caller_pid,
+			s32 caller_tid, u8 is_oneway, u32 code, u8 buf_warn)
+{
+	struct millet_msg msg;
+	unsigned long flags;
+	unsigned long now = jiffies;
+
+	if (dst_uid < 10000)
+		return;
+
+	/* light rate limit: binder traffic is extremely frequent */
+	spin_lock_irqsave(&millet_bh_lock, flags);
+	if (time_before(now, millet_bh_last_any + msecs_to_jiffies(20))) {
+		spin_unlock_irqrestore(&millet_bh_lock, flags);
+		return;
+	}
+	if ((int)dst_uid == millet_bh_last_uid &&
+	    time_before(now, millet_bh_last_uid_jiffies + msecs_to_jiffies(200))) {
+		spin_unlock_irqrestore(&millet_bh_lock, flags);
+		return;
+	}
+	millet_bh_last_any = now;
+	millet_bh_last_uid = (int)dst_uid;
+	millet_bh_last_uid_jiffies = now;
+	spin_unlock_irqrestore(&millet_bh_lock, flags);
+
+	millet_fill_common(&msg, BINDER_TYPE, BINDER_TYPE, MSG_TO_USER, dst_uid);
+	msg.pri[0] = (u64)buf_warn;
+	msg.mod.k_binder.caller_uid = caller_uid;
+	msg.mod.k_binder.caller_pid = caller_pid;
+	msg.mod.k_binder.caller_tid = caller_tid;
+	msg.mod.k_binder.dst_pid = dst_pid;
+	msg.mod.k_binder.is_oneway = is_oneway;
+	msg.mod.k_binder.code = code;
+	millet_sendmsg(&msg);
+}
+MILLET_EOF
+        python3 - <<'PY'
+from pathlib import Path
+
+# 1) millet.h prototypes
+p = Path('drivers/millet/millet.h')
+s = p.read_text()
+if 'millet_sig_hook' not in s:
+    i = s.rstrip().rfind('#endif')
+    assert i > 0
+    s = s[:i] + (
+        'void millet_sig_hook(int sig, struct task_struct *dst);\n'
+        'void millet_binder_hook(u32 dst_uid, s32 dst_pid, u32 caller_uid, s32 caller_pid,\n'
+        '\t\t\ts32 caller_tid, u8 is_oneway, u32 code, u8 buf_warn);\n\n'
+    ) + s[i:]
+    p.write_text(s)
+
+# 2) binder.c: includes + hook call after target_proc is known
+p = Path('drivers/android/binder.c')
+s = p.read_text()
+if 'millet_binder_hook' not in s:
+    inc = '#include "binder_alloc.h"\n'
+    assert s.count(inc) == 1
+    s = s.replace(inc, '#include <linux/uidgid.h>\n#include <linux/user_namespace.h>\n' + inc, 1)
+
+    anchor = '\tif (target_thread)\n\t\te->to_thread = target_thread->pid;\n\te->to_proc = target_proc->pid;\n'
+    assert s.count(anchor) == 1
+    hook = anchor + '''	{
+		u32 __millet_duid = from_kuid_munged(&init_user_ns,
+						     target_proc->cred->uid);
+		u32 __millet_cuid = from_kuid_munged(&init_user_ns,
+						     proc->cred->uid);
+		u8 __millet_bufwarn = 0;
+
+		if (!reply && (tr->flags & TF_ONE_WAY)) {
+			size_t __bs = target_proc->alloc.buffer_size;
+			size_t __fa = binder_alloc_get_free_async_space(&target_proc->alloc);
+
+			if (__bs > 0 && __fa < (__bs >> 1))
+				__millet_bufwarn = 1;
+		}
+		millet_binder_hook(__millet_duid, target_proc->pid, __millet_cuid,
+				   proc->pid,
+				   thread ? thread->pid : proc->pid,
+				   reply ? 0 : !!(tr->flags & TF_ONE_WAY),
+				   tr->code, __millet_bufwarn);
+	}
+'''
+    s = s.replace(anchor, hook, 1)
+    p.write_text(s)
+
+# 3) signal.c: hook in do_send_sig_info
+p = Path('kernel/signal.c')
+s = p.read_text()
+if 'millet_sig_hook' not in s:
+    anchor = ('int do_send_sig_info(int sig, struct siginfo *info, struct task_struct *p,\n'
+              '\t\t\tbool group)\n{\n\tunsigned long flags;\n\tint ret = -ESRCH;\n')
+    assert s.count(anchor) == 1
+    repl = ('extern void millet_sig_hook(int sig, struct task_struct *dst);\n\n' + anchor +
+            '\n\tmillet_sig_hook(sig, p);\n')
+    s = s.replace(anchor, repl, 1)
+    p.write_text(s)
+
+# 4) Makefile
+p = Path('drivers/millet/Makefile')
+t = p.read_text()
+if 'millet_ev.o' not in t:
+    p.write_text(t + 'obj-y += millet_ev.o\n')
+
+print('millet thaw hooks (binder/signal) installed')
+PY
+    )
+fi
