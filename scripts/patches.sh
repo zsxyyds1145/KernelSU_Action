@@ -442,3 +442,53 @@ if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
 	esac
 fi
 
+
+
+# Akershus only: Linux stable LPM trie for Android 16 network maps.
+if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == all && "${KERNEL_CONFIG:-}" == vendor/zte/akershus_defconfig ]]; then
+    (
+        cd "$KERNEL_DIR"
+        curl -fsSL --retry 3 https://raw.githubusercontent.com/gregkh/linux/linux-4.19.y/kernel/bpf/lpm_trie.c -o kernel/bpf/lpm_trie.c
+        echo '058cae425949550ff15f9d7d4252d78e7d3acd13249a58958c6f3a823a4fcb40  kernel/bpf/lpm_trie.c' | sha256sum -c -
+        python3 - <<'PY'
+from pathlib import Path
+import re
+h = Path('include/uapi/linux/bpf.h')
+s = h.read_text()
+anchor = 'BPF_MAP_TYPE_CGROUP_ARRAY,\n};'
+assert anchor in s and 'BPF_MAP_TYPE_LPM_TRIE' not in s
+h.write_text(s.replace(anchor, '''BPF_MAP_TYPE_CGROUP_ARRAY,
+    BPF_MAP_TYPE_LPM_TRIE = 11,
+};
+
+struct bpf_lpm_trie_key {
+    __u32 prefixlen;
+    __u8 data[0];
+};''', 1))
+p = Path('kernel/bpf/lpm_trie.c')
+s = p.read_text()
+s = re.sub(r'#include <(?:uapi/)?linux/btf.h>\n', '', s)
+s = re.sub(r'static int trie_check_btf\(.*?\n\}\n', '', s, flags=re.S)
+s = re.sub(r'\s*\.map_check_btf = trie_check_btf,', '', s)
+s = re.sub(r'#define LPM_CREATE_FLAG_MASK.*?\n\n', '#define LPM_CREATE_FLAG_MASK BPF_F_NO_PREALLOC\n\n', s, flags=re.S)
+s = s.replace('trie->map.numa_node', 'NUMA_NO_NODE')
+s = s.replace('bpf_map_init_from_attr(&trie->map, attr);', '\n\t'.join('trie->map.%s = attr->%s;' % (f,f) for f in ['map_type','key_size','value_size','max_entries','map_flags']))
+s = s.replace('const struct bpf_map_ops trie_map_ops', 'static const struct bpf_map_ops trie_map_ops')
+assert 'bpf_map_init_from_attr' not in s and 'trie_check_btf' not in s and 'BPF_F_NUMA_NODE' not in s
+p.write_text(s + '''
+static struct bpf_map_type_list lpm_type __read_mostly = {
+    .ops = &trie_map_ops,
+    .type = BPF_MAP_TYPE_LPM_TRIE,
+};
+static int __init register_lpm_map(void)
+{
+    bpf_register_map_type(&lpm_type);
+    return 0;
+}
+late_initcall(register_lpm_map);
+''')
+with open('kernel/bpf/Makefile','a') as f:
+    f.write('\nobj-$(CONFIG_BPF_SYSCALL) += lpm_trie.o\n')
+PY
+    )
+fi
