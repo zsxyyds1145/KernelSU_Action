@@ -492,3 +492,26 @@ with open('kernel/bpf/Makefile','a') as f:
 PY
     )
 fi
+
+# Akershus OS3: expose BPF_FUNC_skb_load_bytes to SOCKET_FILTER (Android 16 netd uses it).
+if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == all && "${KERNEL_CONFIG:-}" == vendor/zte/akershus_defconfig ]]; then
+    (
+        cd "$KERNEL_DIR"
+        python3 - <<'PY'
+from pathlib import Path
+p = Path('net/core/filter.c')
+s = p.read_text()
+i = s.index('sk_filter_func_proto(enum bpf_func_id func_id)')
+j = s.index('tc_cls_act_func_proto(enum bpf_func_id func_id)', i)
+seg = s[i:j]
+if 'BPF_FUNC_skb_load_bytes' not in seg:
+    assert 'BPF_FUNC_get_socket_uid' in seg and 'default:' in seg
+    seg = seg.replace('default:', 'case BPF_FUNC_skb_load_bytes:\n\t\treturn &bpf_skb_load_bytes_proto;\n\tdefault:', 1)
+    s = s[:i] + seg + s[j:]
+    p.write_text(s)
+    print('patched sk_filter_func_proto: +BPF_FUNC_skb_load_bytes')
+else:
+    print('sk_filter_func_proto already has skb_load_bytes')
+PY
+    )
+fi
