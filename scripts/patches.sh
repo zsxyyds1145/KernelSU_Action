@@ -1523,3 +1523,19 @@ print('binder.c: added millet_binder_hook prototype')
 PY
     )
 fi
+
+# Akershus OS3: 4.9 has no linux/sched/signal.h (split in 4.11); drop that include from millet_ev.c
+if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == all && "${KERNEL_CONFIG:-}" == vendor/zte/akershus_defconfig ]]; then
+    (
+        cd "$KERNEL_DIR"
+        python3 - <<'PY'
+from pathlib import Path
+p = Path('drivers/millet/millet_ev.c')
+s = p.read_text()
+if '#include <linux/sched/signal.h>\n' in s:
+    s = s.replace('#include <linux/sched/signal.h>\n', '')
+    p.write_text(s)
+print('millet_ev.c: removed linux/sched/signal.h include for 4.9')
+PY
+    )
+fi
