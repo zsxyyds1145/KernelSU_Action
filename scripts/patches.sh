@@ -1161,3 +1161,12 @@ MILLET_EOF
         echo 'millet 4.9 port (phase 1) installed'
     )
 fi
+
+# Akershus OS3: millet netlink proto 31 conflicts with RMNET_NETLINK_PROTO (rmnet_data, 4.9) -> use 29
+if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == all && "${KERNEL_CONFIG:-}" == vendor/zte/akershus_defconfig ]]; then
+    (
+        cd "$KERNEL_DIR"
+        sed -i 's/#define CONFIG_MILLET_NETLINK_PROTO 31/#define CONFIG_MILLET_NETLINK_PROTO 29/' drivers/millet/millet.h
+        grep -n 'CONFIG_MILLET_NETLINK_PROTO' drivers/millet/millet.h
+    )
+fi
