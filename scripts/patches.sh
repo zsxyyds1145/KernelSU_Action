@@ -515,3 +515,649 @@ else:
 PY
     )
 fi
+
+# Akershus OS3: millet (Xiaomi app freezer backend) 4.9 port - phase 1: netlink core + handshake.
+if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == all && "${KERNEL_CONFIG:-}" == vendor/zte/akershus_defconfig ]]; then
+    (
+        cd "$KERNEL_DIR"
+        mkdir -p drivers/millet
+        cat > drivers/millet/millet.h <<'MILLET_EOF'
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef _MILLET_H_
+#define _MILLET_H_
+
+#include <linux/types.h>
+#include <linux/ktime.h>
+#include <linux/timekeeping.h>
+#include <linux/string.h>
+#include <linux/sched.h>
+
+#ifndef CONFIG_MILLET_NETLINK_PROTO
+#define CONFIG_MILLET_NETLINK_PROTO 31
+#endif
+
+#define NETLINK_MILLET		CONFIG_MILLET_NETLINK_PROTO
+#define MILLET_KERNEL_ID	0x12341234ULL
+#define MILLET_USER_ID		0xabcddcbaULL
+
+#define MILLET_PRI_USER_LEN	6
+#define MILLET_PRI_KERN_LEN	7
+
+enum millet_type {
+	O_TYPE = 0,
+	SIG_TYPE = 1,
+	BINDER_TYPE = 2,
+	BINDER_ST_TYPE = 3,
+	MEM_TYPE = 4,
+	PKG_TYPE = 5,
+	HANDSHK_TYPE = 6,
+	MILLET_TYPES_NUM = 7,
+};
+
+enum millet_msg_type {
+	O_MSG = 0,
+	LOOPBACK_MSG = 1,
+	MSG_TO_USER = 2,
+	MSG_TO_KERN = 3,
+	MSG_TYPE_MAX = 4,
+};
+
+enum millet_binder_stat {
+	BINDER_IN_IDLE = 0,
+	BINDER_IN_BUSY = 1,
+	BINDER_THREAD_IN_BUSY = 2,
+	BINDER_PROC_IN_BUSY = 3,
+	BINDER_IN_TRANSACTION = 4,
+};
+
+enum millet_pkg_cmd {
+	PKG_CMD_ADD_UID = 1,
+	PKG_CMD_DEL_UID = 2,
+	PKG_CMD_CLEAR_ALL_UID = 3,
+};
+
+struct millet_userconf {
+	u32 owner;
+	u32 msg_type;
+	u64 src_port;
+	u64 dest_port;
+	u64 pri[MILLET_PRI_USER_LEN];
+	union {
+		struct {
+			u32 cmd;
+			u32 uid;
+		} pkg;
+		struct {
+			u32 uid;
+			u32 reserved;
+		} binder_st;
+		u64 raw;
+	} mod;
+};
+
+struct millet_msg {
+	u32 type;
+	u32 owner;
+	u32 msg_type;
+	u32 pad0;
+	u64 src_port;
+	u64 dest_port;
+	u32 uid;
+	u32 pad1;
+	s64 tv_sec;
+	s64 tv_nsec;
+	u64 pri[MILLET_PRI_KERN_LEN];
+	union {
+		struct {
+			u64 pad;
+			s32 killed_pid;
+			u32 reserved;
+		} k_sig;
+		struct {
+			u64 pad;
+			u32 caller_uid;
+			s32 caller_pid;
+			s32 caller_tid;
+			s32 dst_pid;
+			u8 is_oneway;
+			u8 pad2[3];
+			u32 code;
+		} k_binder;
+		struct {
+			s32 pid;
+			s32 tid;
+			u32 reason;
+			u32 reserved;
+		} k_binder_stat;
+		u8 raw[32];
+	} mod;
+};
+
+typedef void (*millet_recv_fn_t)(const struct millet_userconf *uc, u32 src_pid);
+
+/* implemented in kernel/cgroup_freezer.c for the 4.9 port */
+extern bool cgroup_task_frozen(struct task_struct *task);
+
+static inline bool millet_is_task_frozen(struct task_struct *task)
+{
+	if (!task)
+		return false;
+	return cgroup_task_frozen(task);
+}
+
+static inline void millet_fill_common(struct millet_msg *msg,
+				      enum millet_type type,
+				      enum millet_type owner,
+				      enum millet_msg_type msg_type,
+				      u32 uid)
+{
+	struct timespec64 ts;
+
+	memset(msg, 0, sizeof(*msg));
+	ktime_get_ts64(&ts);
+	msg->type = type;
+	msg->owner = owner;
+	msg->msg_type = msg_type;
+	msg->src_port = MILLET_KERNEL_ID;
+	msg->dest_port = MILLET_USER_ID;
+	msg->uid = uid;
+	msg->tv_sec = ts.tv_sec;
+	msg->tv_nsec = ts.tv_nsec;
+}
+
+int millet_register_recv_hook(enum millet_type type, millet_recv_fn_t fn);
+void millet_unregister_recv_hook(enum millet_type type);
+int millet_sendmsg(const struct millet_msg *msg);
+u32 millet_get_portid(enum millet_type owner);
+enum millet_type millet_get_any_active_owner(void);
+
+int millet_binder_init(void);
+void millet_binder_exit(void);
+int millet_sig_init(void);
+void millet_sig_exit(void);
+int millet_pkg_init(void);
+void millet_pkg_exit(void);
+int millet_hs_init(void);
+void millet_hs_exit(void);
+void millet_hs_notify_online(void);
+
+unsigned int millet_pkg_concerned_count(void);
+
+#ifdef CONFIG_MILLET_DEBUG
+#define millet_dbg(fmt, ...) pr_info("millet: " fmt, ##__VA_ARGS__)
+#else
+#define millet_dbg(fmt, ...) no_printk("millet: " fmt, ##__VA_ARGS__)
+#endif
+
+#endif
+MILLET_EOF
+        cat > drivers/millet/millet_core.c <<'MILLET_EOF'
+// SPDX-License-Identifier: GPL-2.0-only
+/* 4.9 port of Xiaomi HyperOS millet netlink core (from cmillet clean-room ABI) */
+#include <linux/atomic.h>
+#include <linux/init.h>
+#include <linux/kernel.h>
+#include <linux/module.h>
+#include <linux/netlink.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/skbuff.h>
+#include <linux/spinlock.h>
+#include <linux/stddef.h>
+#include <linux/workqueue.h>
+#include <net/net_namespace.h>
+#include <net/sock.h>
+
+#include "millet.h"
+
+#define MILLET_TX_RING_SIZE	256
+#define MILLET_TX_RING_MASK	(MILLET_TX_RING_SIZE - 1)
+
+static struct sock *millet_nl_sk;
+static atomic_t millet_portids[MILLET_TYPES_NUM];
+static millet_recv_fn_t millet_recv_hooks[MILLET_TYPES_NUM];
+static DEFINE_SPINLOCK(millet_hook_lock);
+
+static struct millet_msg millet_tx_ring[MILLET_TX_RING_SIZE];
+static unsigned int millet_tx_head;
+static unsigned int millet_tx_tail;
+static DEFINE_RAW_SPINLOCK(millet_tx_lock);
+
+static atomic64_t stat_tx_sent[MILLET_TYPES_NUM];
+static atomic64_t stat_tx_drop;
+static atomic64_t stat_rx_loopback;
+static atomic64_t stat_rx_cmd;
+static atomic64_t stat_nl_err;
+
+static void millet_tx_work_fn(struct work_struct *work);
+static DECLARE_WORK(millet_tx_work, millet_tx_work_fn);
+
+static bool millet_valid_type(enum millet_type type)
+{
+	return type > O_TYPE && type < MILLET_TYPES_NUM;
+}
+
+int millet_register_recv_hook(enum millet_type type, millet_recv_fn_t fn)
+{
+	unsigned long flags;
+
+	if (!millet_valid_type(type))
+		return -EINVAL;
+
+	spin_lock_irqsave(&millet_hook_lock, flags);
+	millet_recv_hooks[type] = fn;
+	spin_unlock_irqrestore(&millet_hook_lock, flags);
+	return 0;
+}
+
+void millet_unregister_recv_hook(enum millet_type type)
+{
+	unsigned long flags;
+
+	if (!millet_valid_type(type))
+		return;
+
+	spin_lock_irqsave(&millet_hook_lock, flags);
+	millet_recv_hooks[type] = NULL;
+	spin_unlock_irqrestore(&millet_hook_lock, flags);
+}
+
+u32 millet_get_portid(enum millet_type owner)
+{
+	if (!millet_valid_type(owner))
+		return 0;
+	return (u32)atomic_read(&millet_portids[owner]);
+}
+
+enum millet_type millet_get_any_active_owner(void)
+{
+	static const enum millet_type pref[] = { PKG_TYPE, BINDER_TYPE, SIG_TYPE };
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(pref); i++) {
+		if (millet_get_portid(pref[i]) != 0)
+			return pref[i];
+	}
+	return O_TYPE;
+}
+
+static int millet_nl_unicast_now(const struct millet_msg *msg, u32 portid)
+{
+	struct sk_buff *skb;
+	struct nlmsghdr *nlh;
+	struct sock *sk = READ_ONCE(millet_nl_sk);
+	int ret;
+
+	if (!sk || !portid)
+		return -ENOTCONN;
+
+	skb = nlmsg_new(sizeof(*msg), GFP_KERNEL);
+	if (!skb)
+		return -ENOMEM;
+
+	nlh = nlmsg_put(skb, 0, 0, NLMSG_DONE, sizeof(*msg), 0);
+	if (!nlh) {
+		kfree_skb(skb);
+		return -EMSGSIZE;
+	}
+
+	memcpy(nlmsg_data(nlh), msg, sizeof(*msg));
+	ret = netlink_unicast(sk, skb, portid, MSG_DONTWAIT);
+	if (ret < 0) {
+		atomic64_inc(&stat_nl_err);
+		if (ret == -ECONNREFUSED) {
+			if (millet_valid_type(msg->owner))
+				atomic_cmpxchg(&millet_portids[msg->owner], portid, 0);
+		}
+		return ret;
+	}
+
+	if (millet_valid_type(msg->type))
+		atomic64_inc(&stat_tx_sent[msg->type]);
+	return 0;
+}
+
+static void millet_tx_work_fn(struct work_struct *work)
+{
+	struct millet_msg msg;
+	unsigned long flags;
+	bool has_msg;
+	u32 portid;
+
+	for (;;) {
+		raw_spin_lock_irqsave(&millet_tx_lock, flags);
+		if (millet_tx_head != millet_tx_tail) {
+			msg = millet_tx_ring[millet_tx_tail & MILLET_TX_RING_MASK];
+			millet_tx_tail++;
+			has_msg = true;
+		} else {
+			has_msg = false;
+		}
+		raw_spin_unlock_irqrestore(&millet_tx_lock, flags);
+
+		if (!has_msg)
+			break;
+
+		portid = millet_get_portid(msg.owner);
+		if (!portid)
+			continue;
+
+		millet_nl_unicast_now(&msg, portid);
+	}
+}
+
+int millet_sendmsg(const struct millet_msg *msg)
+{
+	unsigned long flags;
+
+	if (!msg || !millet_valid_type(msg->type) || !millet_valid_type(msg->owner))
+		return -EINVAL;
+
+	if (!millet_get_portid(msg->owner))
+		return -ENOTCONN;
+
+	raw_spin_lock_irqsave(&millet_tx_lock, flags);
+	if ((millet_tx_head - millet_tx_tail) >= MILLET_TX_RING_SIZE) {
+		raw_spin_unlock_irqrestore(&millet_tx_lock, flags);
+		atomic64_inc(&stat_tx_drop);
+		return -ENOBUFS;
+	}
+	millet_tx_ring[millet_tx_head & MILLET_TX_RING_MASK] = *msg;
+	millet_tx_head++;
+	raw_spin_unlock_irqrestore(&millet_tx_lock, flags);
+
+	queue_work(system_highpri_wq, &millet_tx_work);
+	return 0;
+}
+
+static void millet_handle_loopback(enum millet_type owner, u32 src_pid)
+{
+	struct millet_msg reply;
+
+	atomic_set(&millet_portids[owner], (int)src_pid);
+	atomic64_inc(&stat_rx_loopback);
+	millet_dbg("loopback registered owner=%d pid=%u\n", owner, src_pid);
+
+	millet_fill_common(&reply, owner, owner, LOOPBACK_MSG, 0);
+	millet_nl_unicast_now(&reply, src_pid);
+
+	if (millet_get_portid(SIG_TYPE) &&
+	    millet_get_portid(BINDER_TYPE) &&
+	    millet_get_portid(PKG_TYPE))
+		millet_hs_notify_online();
+}
+
+static void millet_nl_recv(struct sk_buff *skb)
+{
+	struct nlmsghdr *nlh;
+	struct millet_userconf uc;
+	millet_recv_fn_t fn = NULL;
+	unsigned long flags;
+
+	if (!skb || skb->len < nlmsg_total_size(sizeof(uc)))
+		return;
+
+	nlh = nlmsg_hdr(skb);
+	if (nlmsg_len(nlh) < sizeof(uc))
+		return;
+
+	memcpy(&uc, nlmsg_data(nlh), sizeof(uc));
+
+	if (uc.src_port != MILLET_USER_ID || uc.dest_port != MILLET_KERNEL_ID) {
+		millet_dbg("bad port magic src=0x%llx dst=0x%llx\n",
+			   uc.src_port, uc.dest_port);
+		return;
+	}
+
+	if (!millet_valid_type(uc.owner))
+		return;
+
+	if (uc.msg_type == LOOPBACK_MSG) {
+		millet_handle_loopback(uc.owner, nlh->nlmsg_pid);
+		return;
+	}
+
+	if (uc.msg_type == MSG_TO_KERN) {
+		atomic64_inc(&stat_rx_cmd);
+		spin_lock_irqsave(&millet_hook_lock, flags);
+		fn = millet_recv_hooks[uc.owner];
+		spin_unlock_irqrestore(&millet_hook_lock, flags);
+
+		if (fn)
+			fn(&uc, nlh->nlmsg_pid);
+		return;
+	}
+}
+
+static int millet_stat_show(struct seq_file *m, void *v)
+{
+	static const char *const names[MILLET_TYPES_NUM] = {
+		"NONE", "SIG", "BINDER", "BINDER_STAT", "MEM", "PKG", "HANDSHK"
+	};
+	int i;
+
+	seq_printf(m, "millet_netlink_proto: %d\n", NETLINK_MILLET);
+	seq_printf(m, "rx_loopback: %lld\n", atomic64_read(&stat_rx_loopback));
+	seq_printf(m, "rx_cmd: %lld\n", atomic64_read(&stat_rx_cmd));
+	seq_printf(m, "tx_drop: %lld\n", atomic64_read(&stat_tx_drop));
+	seq_printf(m, "nl_err: %lld\n", atomic64_read(&stat_nl_err));
+	seq_printf(m, "concerned_uids: %u\n", millet_pkg_concerned_count());
+	for (i = 1; i < MILLET_TYPES_NUM; i++) {
+		seq_printf(m, "type[%d:%-11s] portid=%-8u tx_sent=%lld\n",
+			   i, names[i], millet_get_portid(i),
+			   atomic64_read(&stat_tx_sent[i]));
+	}
+	return 0;
+}
+
+static int millet_stat_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, millet_stat_show, NULL);
+}
+
+static const struct file_operations millet_stat_fops = {
+	.open		= millet_stat_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
+static int __init millet_init(void)
+{
+	struct netlink_kernel_cfg cfg = {
+		.input = millet_nl_recv,
+	};
+	int ret;
+
+	BUILD_BUG_ON(sizeof(struct millet_userconf) != 80);
+	BUILD_BUG_ON(sizeof(struct millet_msg) != 144);
+
+	millet_nl_sk = netlink_kernel_create(&init_net, NETLINK_MILLET, &cfg);
+	if (!millet_nl_sk) {
+		pr_err("millet: failed to create netlink socket proto=%d\n",
+		       NETLINK_MILLET);
+		return -ENOMEM;
+	}
+
+	ret = millet_hs_init();
+	if (ret)
+		pr_warn("millet: hs init failed: %d\n", ret);
+
+	ret = millet_pkg_init();
+	if (ret)
+		pr_warn("millet: pkg init failed: %d\n", ret);
+
+	proc_create("millet_stat", 0444, NULL, &millet_stat_fops);
+
+	pr_info("millet: 4.9 port initialized (netlink proto=%d)\n", NETLINK_MILLET);
+	return 0;
+}
+late_initcall(millet_init);
+MILLET_EOF
+        cat > drivers/millet/millet_hs.c <<'MILLET_EOF'
+// SPDX-License-Identifier: GPL-2.0-only
+#include <linux/workqueue.h>
+#include <linux/jiffies.h>
+
+#include "millet.h"
+
+static void millet_hs_send(void)
+{
+	struct millet_msg msg;
+	enum millet_type owner = millet_get_any_active_owner();
+
+	if (owner == O_TYPE)
+		return;
+
+	millet_fill_common(&msg, HANDSHK_TYPE, owner, MSG_TO_USER, 0);
+	millet_sendmsg(&msg);
+}
+
+static void millet_hs_online_work_fn(struct work_struct *work)
+{
+	millet_hs_send();
+}
+
+static DECLARE_DELAYED_WORK(millet_hs_online_work, millet_hs_online_work_fn);
+
+void millet_hs_notify_online(void)
+{
+	mod_delayed_work(system_wq, &millet_hs_online_work,
+			 msecs_to_jiffies(2000));
+}
+
+static void millet_hs_recv(const struct millet_userconf *uc, u32 src_pid)
+{
+	millet_dbg("hs recv loop_once from pid=%u\n", src_pid);
+	millet_hs_send();
+}
+
+int millet_hs_init(void)
+{
+	return millet_register_recv_hook(HANDSHK_TYPE, millet_hs_recv);
+}
+
+void millet_hs_exit(void)
+{
+	cancel_delayed_work_sync(&millet_hs_online_work);
+	millet_unregister_recv_hook(HANDSHK_TYPE);
+}
+MILLET_EOF
+        cat > drivers/millet/millet_pkg.c <<'MILLET_EOF'
+// SPDX-License-Identifier: GPL-2.0-only
+/* 4.9 millet pkg module: concerned-uid list only (netfilter wakeup is phase 2) */
+#include <linux/atomic.h>
+#include <linux/jiffies.h>
+#include <linux/spinlock.h>
+#include <linux/uidgid.h>
+
+#include "millet.h"
+
+#define MILLET_MAX_CONCERNED_UIDS	256
+#define MILLET_PKG_RATELIMIT_MS		1000
+
+struct millet_uid_entry {
+	u32 uid;
+	unsigned long last_report_jiffies;
+};
+
+static struct millet_uid_entry concerned_uids[MILLET_MAX_CONCERNED_UIDS];
+static unsigned int concerned_count;
+static atomic_t concerned_count_fast = ATOMIC_INIT(0);
+static DEFINE_SPINLOCK(concerned_lock);
+
+unsigned int millet_pkg_concerned_count(void)
+{
+	return (unsigned int)atomic_read(&concerned_count_fast);
+}
+
+static void millet_pkg_add_uid(u32 uid)
+{
+	unsigned long flags;
+	unsigned int i;
+
+	if (uid < 10000)
+		return;
+
+	spin_lock_irqsave(&concerned_lock, flags);
+	for (i = 0; i < concerned_count; i++) {
+		if (concerned_uids[i].uid == uid) {
+			concerned_uids[i].last_report_jiffies = 0;
+			spin_unlock_irqrestore(&concerned_lock, flags);
+			return;
+		}
+	}
+	if (concerned_count < MILLET_MAX_CONCERNED_UIDS) {
+		concerned_uids[concerned_count].uid = uid;
+		concerned_uids[concerned_count].last_report_jiffies = 0;
+		concerned_count++;
+		atomic_set(&concerned_count_fast, (int)concerned_count);
+	}
+	spin_unlock_irqrestore(&concerned_lock, flags);
+	millet_dbg("pkg add uid=%u (total=%u)\n", uid, millet_pkg_concerned_count());
+}
+
+static void millet_pkg_del_uid(u32 uid)
+{
+	unsigned long flags;
+	unsigned int i;
+
+	spin_lock_irqsave(&concerned_lock, flags);
+	for (i = 0; i < concerned_count; i++) {
+		if (concerned_uids[i].uid == uid) {
+			concerned_count--;
+			if (i < concerned_count)
+				concerned_uids[i] = concerned_uids[concerned_count];
+			atomic_set(&concerned_count_fast, (int)concerned_count);
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&concerned_lock, flags);
+	millet_dbg("pkg del uid=%u (total=%u)\n", uid, millet_pkg_concerned_count());
+}
+
+static void millet_pkg_clear_uids(void)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&concerned_lock, flags);
+	concerned_count = 0;
+	atomic_set(&concerned_count_fast, 0);
+	spin_unlock_irqrestore(&concerned_lock, flags);
+	millet_dbg("pkg clear all uids\n");
+}
+
+static void millet_pkg_recv(const struct millet_userconf *uc, u32 src_pid)
+{
+	switch (uc->mod.pkg.cmd) {
+	case PKG_CMD_ADD_UID:
+		millet_pkg_add_uid(uc->mod.pkg.uid);
+		break;
+	case PKG_CMD_DEL_UID:
+		millet_pkg_del_uid(uc->mod.pkg.uid);
+		break;
+	case PKG_CMD_CLEAR_ALL_UID:
+		millet_pkg_clear_uids();
+		break;
+	default:
+		millet_dbg("pkg ignored cmd=%u arg=%u\n",
+			   uc->mod.pkg.cmd, uc->mod.pkg.uid);
+		break;
+	}
+}
+
+int millet_pkg_init(void)
+{
+	return millet_register_recv_hook(PKG_TYPE, millet_pkg_recv);
+}
+
+void millet_pkg_exit(void)
+{
+	millet_unregister_recv_hook(PKG_TYPE);
+}
+MILLET_EOF
+        printf 'obj-y += millet_core.o millet_hs.o millet_pkg.o\n' > drivers/millet/Makefile
+        grep -q 'millet/' drivers/Makefile || printf '\nobj-y += millet/\n' >> drivers/Makefile
+        echo 'millet 4.9 port (phase 1) installed'
+    )
+fi
