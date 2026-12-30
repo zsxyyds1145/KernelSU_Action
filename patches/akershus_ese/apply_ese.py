@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
-"""Install experimental NXP PN81A/PN8XT eSE support into the Axon 9 Pro kernel.
+"""Install the experimental NXP PN81A/PN8XT eSE driver into the Axon 9 Pro kernel.
 
-This is applied from scripts/patches.sh during a GitHub Actions build of the
-akershus kernel profile.  It is intentionally anchor-based and idempotent so a
-build fails loudly if the upstream kernel tree changes shape.
+Driver-only by default. The earlier experiment that enabled qupv3_se0_spi and
+added an ese@0 node in the base DTB made the Axon 9 Pro unbootable (verified
+on 2026-12-30 with both the new and the stock kernel), so that DTB step is
+disabled unless AKERSHUS_ESE_DTB_PATCH=1 is set explicitly for local tests.
+
+Only the dedicated config/akershus-ese.env profile may run this script; the
+normal akershus.env profile is left untouched. It is intentionally
+anchor-based and idempotent so a build fails loudly if the upstream kernel
+tree changes shape.
 """
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -49,6 +56,13 @@ def write(path, text):
 def main():
     if not (KERNEL_DIR / "Makefile").is_file() or not (KERNEL_DIR / "drivers/nfc").is_dir():
         raise SystemExit(f"[akershus-ese] KERNEL_DIR does not look like the kernel tree: {KERNEL_DIR}")
+
+    # Safety: only the dedicated experimental profile may be touched. The
+    # normal akershus.env build must stay exactly as it was.
+    config_env = os.environ.get("CONFIG_ENV", "")
+    if config_env != "config/akershus-ese.env":
+        log(f"CONFIG_ENV={config_env!r} is not config/akershus-ese.env; skipping eSE patch")
+        return
 
     srcdir = KERNEL_DIR / "drivers/nfc/ese"
     srcdir.mkdir(parents=True, exist_ok=True)
@@ -113,44 +127,49 @@ def main():
     else:
         raise SystemExit("[akershus-ese] nqx_ese_pwr() definition not found in nq-nci.c")
 
-    # 5. Put the eSE node on QUPv3 SE0 (SPI @ 880000, CS0) in the base DTB.
+    # 5. eSE device node in the base DTB: DISABLED BY DEFAULT.
     #
-    # The Axon NQ controller is at I2C address 1-0028 and controls eSE power
-    # through TLMM GPIO116 (qcom,nq-esepwr in the board overlay).  SDM845
-    # designs of this generation (e.g. OnePlus 6/6T) wire the PN8x eSE to
-    # qupv3_se0_spi CS0 and reference it as "1-0028"; neither GPIO0..3 nor
-    # qupv3_se0_spi is used by the Axon board overlay.  Putting the node in the
-    # base DTSI means it ends up in Image.gz-dtb, so flashing the kernel image
-    # alone is enough; no dtbo change is required.
-    dts = KERNEL_DIR / "arch/arm64/boot/dts/qcom/sdm845-qupv3.dtsi"
-    s = read(dts)
-    if "nxp,pn81a" not in s:
-        anchor = "\tqupv3_se0_spi: spi@880000 {"
-        start = s.find(anchor)
-        if start < 0:
-            raise SystemExit("[akershus-ese] qupv3_se0_spi node not found")
-        end = s.find("\n\t};\n", start)
-        if end < 0:
-            raise SystemExit("[akershus-ese] end of qupv3_se0_spi node not found")
-        end += len("\n\t};\n")
-        block = s[start:end]
-        if 'status = "disabled";' not in block:
-            raise SystemExit("[akershus-ese] qupv3_se0_spi is not in the expected disabled state")
-        replacement = (
-            '\t\tstatus = "okay";\n'
-            '\t\tese@0 {\n'
-            '\t\t\tcompatible = "nxp,pn81a";\n'
-            '\t\t\treg = <0>;\n'
-            '\t\t\tspi-max-frequency = <8000000>;\n'
-            '\t\t\tnxp,nfcc = "1-0028";\n'
-            '\t\t};\n'
-        )
-        block = block.replace('\t\tstatus = "disabled";\n', replacement, 1)
-        s = s[:start] + block + s[end:]
-        write(dts, s)
-        log("enabled qupv3_se0_spi and added nxp,pn81a eSE node in sdm845-qupv3.dtsi")
+    # Enabling qupv3_se0_spi (spi@880000, GPIO0-3, QUPv3 SE0) in the base DTB
+    # was tested on the Axon 9 Pro on 2026-12-30 and prevented boot (black
+    # screen, red LED, no ADB) with both the Run 30 kernel and the stock
+    # Run 29 kernel. That proves the DTB change alone is fatal on this board,
+    # so it must not be part of a normal build. The old experimental block is
+    # kept only behind an explicit local opt-in for future hardware work.
+    dts_patched = False
+    if os.environ.get("AKERSHUS_ESE_DTB_PATCH") == "1":
+        dts = KERNEL_DIR / "arch/arm64/boot/dts/qcom/sdm845-qupv3.dtsi"
+        s = read(dts)
+        if "nxp,pn81a" not in s:
+            anchor = "\tqupv3_se0_spi: spi@880000 {"
+            start = s.find(anchor)
+            if start < 0:
+                raise SystemExit("[akershus-ese] qupv3_se0_spi node not found")
+            end = s.find("\n\t};\n", start)
+            if end < 0:
+                raise SystemExit("[akershus-ese] end of qupv3_se0_spi node not found")
+            end += len("\n\t};\n")
+            block = s[start:end]
+            if 'status = "disabled";' not in block:
+                raise SystemExit("[akershus-ese] qupv3_se0_spi is not in the expected disabled state")
+            replacement = (
+                '\t\tstatus = "okay";\n'
+                '\t\tese@0 {\n'
+                '\t\t\tcompatible = "nxp,pn81a";\n'
+                '\t\t\treg = <0>;\n'
+                '\t\t\tspi-max-frequency = <8000000>;\n'
+                '\t\t\tnxp,nfcc = "1-0028";\n'
+                '\t\t};\n'
+            )
+            block = block.replace('\t\tstatus = "disabled";\n', replacement, 1)
+            s = s[:start] + block + s[end:]
+            write(dts, s)
+            log("enabled qupv3_se0_spi and added nxp,pn81a eSE node in sdm845-qupv3.dtsi")
+            dts_patched = True
+        else:
+            log("nxp,pn81a eSE node already present in sdm845-qupv3.dtsi")
+            dts_patched = True
     else:
-        log("nxp,pn81a eSE node already present in sdm845-qupv3.dtsi")
+        log("SKIPPING DTB change: enabling qupv3_se0_spi bricks the Axon 9 Pro (2026-12-30); driver has no device node")
 
     # 6. Final sanity checks.
     checks = [
@@ -158,12 +177,13 @@ def main():
         (KERNEL_DIR / "drivers/nfc/Makefile", "CONFIG_NFC_NQ_PN81A"),
         (KERNEL_DIR / "drivers/nfc/nq-nci.h", "int nqx_ese_pwr"),
         (KERNEL_DIR / "drivers/nfc/nq-nci.c", "int nqx_ese_pwr(struct nqx_dev"),
-        (KERNEL_DIR / "arch/arm64/boot/dts/qcom/sdm845-qupv3.dtsi", 'nxp,nfcc = "1-0028"'),
     ]
+    if dts_patched:
+        checks.append((KERNEL_DIR / "arch/arm64/boot/dts/qcom/sdm845-qupv3.dtsi", 'nxp,nfcc = "1-0028"'))
     for path, needle in checks:
         if needle not in read(path):
             raise SystemExit(f"[akershus-ese] verification failed: {needle!r} not in {path}")
-    log("kernel tree patched successfully")
+    log("kernel tree patched successfully" + (" (including experimental DTB change)" if dts_patched else " (driver only; DTB untouched)"))
 
 
 if __name__ == "__main__":
