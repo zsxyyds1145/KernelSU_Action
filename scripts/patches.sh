@@ -1539,3 +1539,10 @@ print('millet_ev.c: removed linux/sched/signal.h include for 4.9')
 PY
     )
 fi
+
+# Akershus OS3: experimental NXP PN81A/PN8XT eSE kernel support.
+# Adds the PN81A SPI driver, exports nqx_ese_pwr() from nq-nci and places the
+# eSE on qupv3_se0_spi CS0 (base DTB, so no dtbo change is needed).
+if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == all && "${KERNEL_CONFIG:-}" == vendor/zte/akershus_defconfig ]]; then
+    python3 "${REPO_ROOT}/patches/akershus_ese/apply_ese.py" "$KERNEL_DIR"
+fi
