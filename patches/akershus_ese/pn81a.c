@@ -263,6 +263,7 @@ static int pn81a_probe(struct spi_device *spi)
 	if (ese_dev == NULL)
 		return -ENOMEM;
 
+	ese_dev->gpio_clear_n = -EINVAL;
 	mutex_init(&ese_dev->mutex);
 	ese_dev->spi = spi;
 	ese_dev->device.minor = MISC_DYNAMIC_MINOR;
